@@ -1,0 +1,235 @@
+#!/bin/bash
+
+IFACE=$(ip route | awk '/default/{print $5}' | head -1)
+GW=$(ip route | awk '/default/{print $3}')
+PID_FILE="/tmp/captive-portal-proxy.pid"
+PROXY_PORT=1666
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -f "$SCRIPT_DIR/../lib/captive-proxy.py" ]; then
+    PROXY="$SCRIPT_DIR/../lib/captive-proxy.py"
+elif [ -f "$HOME/.local/lib/omarchy-captive-portal/captive-proxy.py" ]; then
+    PROXY="$HOME/.local/lib/omarchy-captive-portal/captive-proxy.py"
+else
+    echo "Cannot find captive-proxy.py" >&2
+    exit 1
+fi
+
+BROWSER=""
+
+detect_browser() {
+    if [ -n "$BROWSER" ]; then
+        command -v "$BROWSER" >/dev/null 2>&1 && return 0
+        echo "Specified browser '$BROWSER' not found." >&2
+        return 1
+    fi
+    for cmd in chromium google-chrome google-chrome-stable firefox; do
+        if command -v "$cmd" >/dev/null 2>&1; then
+            BROWSER="$cmd"
+            return 0
+        fi
+    done
+    echo "No supported browser found (tried: chromium, google-chrome, firefox)." >&2
+    return 1
+}
+
+if [ -z "$GW" ] || [ -z "$IFACE" ]; then
+    echo "No gateway found. Are you connected?" >&2
+    exit 1
+fi
+
+get_dhcp_dns() {
+    local ifindex
+    ifindex=$(cat "/sys/class/net/$IFACE/ifindex" 2>/dev/null)
+    [ -z "$ifindex" ] && return 1
+    local lease_file="/run/systemd/netif/leases/$ifindex"
+    [ -f "$lease_file" ] || return 1
+    grep "^DNS=" "$lease_file" | cut -d= -f2 | awk '{print $1}'
+}
+
+detect_portal() {
+    local url response host host_orig
+    for url in "http://$GW/" "http://1.1.1.1/"; do
+        response=$(curl -s -o /dev/null -w '%{redirect_url}' --max-time 8 "$url" 2>/dev/null)
+        [ -z "$response" ] && continue
+        [ "$response" = "$url" ] && continue
+        host=$(echo "$response" | sed -n 's|.*https\?://\([^/]*\).*|\1|p')
+        host_orig="${url#http://}"; host_orig="${host_orig%/}"
+        [ "$host" = "$host_orig" ] && continue
+        echo "$response"
+        return 0
+    done
+    return 1
+}
+
+is_proxy_running() {
+    [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null
+}
+
+start_proxy() {
+    local dns="$1"
+    python3 "$PROXY" --interface "$IFACE" --dns "$dns" --port "$PROXY_PORT" &
+    for i in $(seq 1 20); do
+        if is_proxy_running; then
+            return 0
+        fi
+        sleep 0.25
+    done
+    echo "Proxy failed to start." >&2
+    return 1
+}
+
+stop_proxy() {
+    if [ -f "$PID_FILE" ]; then
+        local pid
+        pid=$(cat "$PID_FILE")
+        kill "$pid" 2>/dev/null
+        rm -f "$PID_FILE"
+    fi
+}
+
+launch_browser() {
+    local url="$1"
+    case "$BROWSER" in
+        chromium|google-chrome|google-chrome-stable)
+            nohup "$BROWSER" \
+                --incognito \
+                --no-first-run \
+                --proxy-server="socks5://127.0.0.1:$PROXY_PORT" \
+                --host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE 127.0.0.1" \
+                "$url" >/dev/null 2>&1 & disown
+            ;;
+        firefox)
+            nohup firefox \
+                --private-window \
+                "$url" >/dev/null 2>&1 & disown
+            echo "Note: Firefox does not support --proxy-server per-instance." >&2
+            echo "The system proxy is not changed. If DNS resolution fails," >&2
+            echo "consider using Chromium for captive portal handling." >&2
+            ;;
+        *)
+            nohup xdg-open "$url" >/dev/null 2>&1 & disown
+            ;;
+    esac
+}
+
+case "${1:-}" in
+    on)
+        shift
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --browser)
+                    BROWSER="$2"
+                    shift 2
+                    ;;
+                *)
+                    echo "Unknown option: $1" >&2
+                    exit 1
+                    ;;
+            esac
+        done
+
+        if is_proxy_running; then
+            echo "Proxy already running (PID $(cat "$PID_FILE"))."
+            echo "Run: omarchy-captive-portal off"
+            exit 0
+        fi
+
+        if ! detect_browser; then
+            exit 1
+        fi
+
+        echo -n "Detecting captive portal... "
+        PORTAL_URL=$(detect_portal)
+        if [ -z "$PORTAL_URL" ]; then
+            echo "not found."
+            echo "Opening gateway directly."
+            PORTAL_URL="http://$GW/"
+        else
+            echo "found."
+            echo "  URL: $PORTAL_URL"
+        fi
+
+        DHCP_DNS=$(get_dhcp_dns)
+        if [ -z "$DHCP_DNS" ]; then
+            echo "No DHCP DNS found. Cannot start proxy." >&2
+            exit 1
+        fi
+        echo "  DHCP DNS: $DHCP_DNS"
+
+        echo -n "Starting SOCKS5 proxy on port $PROXY_PORT... "
+        start_proxy "$DHCP_DNS" || exit 1
+        echo "running (PID $(cat "$PID_FILE"))."
+
+        echo "Opening $BROWSER with proxy..."
+        launch_browser "$PORTAL_URL"
+        echo ""
+        echo "Browser is using the SOCKS5 proxy for DNS."
+        echo "Accept the portal terms, then run: omarchy-captive-portal off"
+        ;;
+    off)
+        if is_proxy_running; then
+            echo "Stopping proxy (PID $(cat "$PID_FILE"))..."
+            stop_proxy
+            echo "Done."
+        else
+            echo "Proxy not running."
+        fi
+        ;;
+    status)
+        echo "Interface: $IFACE"
+        echo "Gateway: $GW"
+        DHCP_DNS=$(get_dhcp_dns)
+        echo "DHCP DNS: ${DHCP_DNS:-none}"
+        if is_proxy_running; then
+            echo "Proxy: running (PID $(cat "$PID_FILE"), port $PROXY_PORT)"
+        else
+            echo "Proxy: stopped"
+        fi
+        echo ""
+        echo -n "Captive portal: "
+        PORTAL_URL=$(detect_portal)
+        if [ -n "$PORTAL_URL" ]; then
+            echo "detected"
+            echo "  URL: $PORTAL_URL"
+        else
+            echo "not detected"
+        fi
+        ;;
+    debug)
+        echo "=== Network ==="
+        echo "Interface: $IFACE  Gateway: $GW"
+        ip addr show "$IFACE" 2>/dev/null | grep inet
+        echo ""
+        echo "=== DNS ==="
+        resolvectl status 2>/dev/null
+        echo ""
+        echo "=== DHCP lease ==="
+        DHCP_DNS=$(get_dhcp_dns)
+        echo "DHCP DNS: ${DHCP_DNS:-none found}"
+        echo ""
+        echo "=== HTTP probes ==="
+        echo -n "  Gateway:  "
+        curl -s -o /dev/null -w "HTTP %{http_code} (redirect: %{redirect_url})\n" --max-time 5 "http://$GW/" 2>/dev/null || echo "failed"
+        echo -n "  1.1.1.1:  "
+        curl -s -o /dev/null -w "HTTP %{http_code} (redirect: %{redirect_url})\n" --max-time 5 "http://1.1.1.1/" 2>/dev/null || echo "failed"
+        echo ""
+        echo "=== DNS-over-HTTPS ==="
+        echo -n "  Google (8.8.8.8):  "
+        curl -sf --max-time 5 --resolve "dns.google:443:8.8.8.8" \
+            "https://dns.google/resolve?name=example.com&type=A" 2>/dev/null | grep -oP '"data"\s*:\s*"\K[^"]+' || echo "failed"
+        echo -n "  Cloudflare (1.1.1.1): "
+        curl -sf --max-time 5 --resolve "cloudflare-dns.com:443:1.1.1.1" \
+            "https://cloudflare-dns.com/dns-query?name=example.com&type=A" \
+            -H "accept: application/dns-json" 2>/dev/null | grep -oP '"data"\s*:\s*"\K[^"]+' || echo "failed"
+        echo ""
+        echo "=== Proxy ==="
+        if is_proxy_running; then
+            echo "Running (PID $(cat "$PID_FILE"), port $PROXY_PORT)"
+        else
+            echo "Stopped"
+        fi
+        ;;
+    *)
+        echo "Usage: omarchy-captive-portal on [--browser BROWSER]|off|status|debug"
+        ;;
+esac
