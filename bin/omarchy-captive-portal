@@ -170,16 +170,18 @@ case "${1:-}" in
 
         if is_proxy_running; then
             echo "Proxy already running (PID $(cat "$PID_FILE"))."
-            echo "Run: omarchy-captive-portal off"
+            notify "Proxy already running. Run: omarchy-captive-portal off"
             exit 0
         fi
 
         if ! detect_browser; then
+            notify "No supported browser found."
             exit 1
         fi
 
         echo -n "Detecting captive portal... "
         PORTAL_URL=$(detect_portal)
+        PORTAL_DETECTED=0
         if [ -z "$PORTAL_URL" ]; then
             echo "not found."
             echo "Opening gateway directly."
@@ -187,11 +189,13 @@ case "${1:-}" in
         else
             echo "found."
             echo "  URL: $PORTAL_URL"
+            PORTAL_DETECTED=1
         fi
 
         DHCP_DNS=$(get_dhcp_dns)
         if [ -z "$DHCP_DNS" ]; then
             echo "No DHCP DNS found. Cannot start proxy." >&2
+            notify "No DHCP DNS found. Cannot start proxy."
             exit 1
         fi
         echo "  DHCP DNS: $DHCP_DNS"
@@ -205,11 +209,14 @@ case "${1:-}" in
         notify "Browser opened. Accept the portal terms."
         echo ""
         echo "Browser is using the SOCKS5 proxy for DNS."
-        echo "Proxy will auto-stop when the portal is accepted."
-        echo "Run: omarchy-captive-portal off  (to stop manually)"
 
-        watch_for_connectivity &
-        echo $! > "$WATCHER_PID_FILE"
+        if [ "$PORTAL_DETECTED" -eq 1 ]; then
+            echo "Proxy will auto-stop when the portal is accepted."
+            watch_for_connectivity &
+            echo $! > "$WATCHER_PID_FILE"
+        else
+            echo "No portal detected. Run: omarchy-captive-portal off  (to stop manually)"
+        fi
         ;;
     off)
         stop_watcher
