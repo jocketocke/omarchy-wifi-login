@@ -4,6 +4,7 @@ IFACE=$(ip route | awk '/default/{print $5}' | head -1)
 GW=$(ip route | awk '/default/{print $3}')
 PID_FILE="/tmp/captive-portal-proxy.pid"
 PROXY_LOG="/tmp/captive-portal-proxy.log"
+WATCHER_PID_FILE="/tmp/captive-portal-watcher.pid"
 PROXY_PORT=1666
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 if [ -f "$SCRIPT_DIR/../lib/captive-proxy.py" ]; then
@@ -66,6 +67,10 @@ is_proxy_running() {
     [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null
 }
 
+is_watcher_running() {
+    [ -f "$WATCHER_PID_FILE" ] && kill -0 "$(cat "$WATCHER_PID_FILE")" 2>/dev/null
+}
+
 start_proxy() {
     local dns="$1"
     python3 "$PROXY" --interface "$IFACE" --dns "$dns" --port "$PROXY_PORT" >"$PROXY_LOG" 2>&1 &
@@ -87,6 +92,39 @@ stop_proxy() {
         rm -f "$PID_FILE"
     fi
     rm -f "$PROXY_LOG"
+}
+
+stop_watcher() {
+    if [ -f "$WATCHER_PID_FILE" ]; then
+        local pid
+        pid=$(cat "$WATCHER_PID_FILE")
+        kill "$pid" 2>/dev/null
+        rm -f "$WATCHER_PID_FILE"
+    fi
+}
+
+notify() {
+    notify-send "WiFi Login" "$1" 2>/dev/null
+}
+
+watch_for_connectivity() {
+    local attempts=0
+    local max_attempts=30
+    while is_proxy_running && [ $attempts -lt $max_attempts ]; do
+        sleep 10
+        attempts=$((attempts + 1))
+        PORTAL_CHECK=$(detect_portal)
+        if [ -z "$PORTAL_CHECK" ]; then
+            stop_proxy
+            notify "Internet connected, proxy stopped."
+            stop_watcher
+            return 0
+        fi
+    done
+    if is_proxy_running; then
+        notify "Portal still active after 5 minutes. Run: omarchy-captive-portal off"
+    fi
+    stop_watcher
 }
 
 launch_browser() {
@@ -164,11 +202,17 @@ case "${1:-}" in
 
         echo "Opening $BROWSER with proxy..."
         launch_browser "$PORTAL_URL"
+        notify "Browser opened. Accept the portal terms."
         echo ""
         echo "Browser is using the SOCKS5 proxy for DNS."
-        echo "Accept the portal terms, then run: omarchy-captive-portal off"
+        echo "Proxy will auto-stop when the portal is accepted."
+        echo "Run: omarchy-captive-portal off  (to stop manually)"
+
+        watch_for_connectivity &
+        echo $! > "$WATCHER_PID_FILE"
         ;;
     off)
+        stop_watcher
         if is_proxy_running; then
             echo "Stopping proxy (PID $(cat "$PID_FILE"))..."
             stop_proxy
@@ -186,6 +230,9 @@ case "${1:-}" in
             echo "Proxy: running (PID $(cat "$PID_FILE"), port $PROXY_PORT)"
         else
             echo "Proxy: stopped"
+        fi
+        if is_watcher_running; then
+            echo "Watcher: running (PID $(cat "$WATCHER_PID_FILE"))"
         fi
         echo ""
         echo -n "Captive portal: "
@@ -325,6 +372,9 @@ print(f'answers: {anc}')
             echo "Running (PID $(cat "$PID_FILE"), port $PROXY_PORT)"
         else
             echo "Stopped"
+        fi
+        if is_watcher_running; then
+            echo "Watcher: running (PID $(cat "$WATCHER_PID_FILE"))"
         fi
         if [ -f "$PROXY_LOG" ]; then
             echo ""

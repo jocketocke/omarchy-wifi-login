@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=WiFi Login
+Comment=Handle captive portal login pages
+Exec=omarchy-captive-portal on
+Icon=network-wireless
+Categories=Network;System;
+Terminal=false
+StartupNotify=false
