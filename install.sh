@@ -124,10 +124,6 @@ if changed:
     shutil.copy2(path, path + ".bak")
     print(f"  Backup: {path}.bak")
     new_json = json.dumps(config, indent=2, ensure_ascii=False)
-    lines = new_json.split('\n')
-    for i in range(len(lines)):
-        if lines[i].rstrip().endswith('{') and i + 1 < len(lines) and lines[i+1].strip() == '':
-            continue
     with open(path, 'w') as f:
         f.write(new_json)
         f.write('\n')

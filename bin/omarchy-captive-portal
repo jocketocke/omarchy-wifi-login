@@ -3,6 +3,7 @@
 IFACE=$(ip route | awk '/default/{print $5}' | head -1)
 GW=$(ip route | awk '/default/{print $3}')
 PID_FILE="/tmp/captive-portal-proxy.pid"
+PROXY_LOG="/tmp/captive-portal-proxy.log"
 PROXY_PORT=1666
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 if [ -f "$SCRIPT_DIR/../lib/captive-proxy.py" ]; then
@@ -52,7 +53,7 @@ detect_portal() {
         response=$(curl -s -o /dev/null -w '%{redirect_url}' --max-time 8 "$url" 2>/dev/null)
         [ -z "$response" ] && continue
         [ "$response" = "$url" ] && continue
-        host=$(echo "$response" | sed -n 's|.*https\?://\([^/]*\).*|\1|p')
+        host=$(echo "$response" | sed -n 's|https\?://\([^/]*\).*|\1|p')
         host_orig="${url#http://}"; host_orig="${host_orig%/}"
         [ "$host" = "$host_orig" ] && continue
         echo "$response"
@@ -67,7 +68,7 @@ is_proxy_running() {
 
 start_proxy() {
     local dns="$1"
-    python3 "$PROXY" --interface "$IFACE" --dns "$dns" --port "$PROXY_PORT" &
+    python3 "$PROXY" --interface "$IFACE" --dns "$dns" --port "$PROXY_PORT" >"$PROXY_LOG" 2>&1 &
     for i in $(seq 1 20); do
         if is_proxy_running; then
             return 0
@@ -85,6 +86,7 @@ stop_proxy() {
         kill "$pid" 2>/dev/null
         rm -f "$PID_FILE"
     fi
+    rm -f "$PROXY_LOG"
 }
 
 launch_browser() {
@@ -196,38 +198,141 @@ case "${1:-}" in
         fi
         ;;
     debug)
+        DEBUG_LOG="/tmp/captive-portal-debug.log"
+        exec > >(tee "$DEBUG_LOG") 2>&1
+        echo "=== Captive Portal Debug ==="
+        date
+        echo ""
+
         echo "=== Network ==="
         echo "Interface: $IFACE  Gateway: $GW"
         ip addr show "$IFACE" 2>/dev/null | grep inet
         echo ""
+
+        echo "=== Routing ==="
+        ip route show default
+        echo ""
+
         echo "=== DNS ==="
         resolvectl status 2>/dev/null
         echo ""
-        echo "=== DHCP lease ==="
+
+        echo "=== DHCP Lease ==="
         DHCP_DNS=$(get_dhcp_dns)
         echo "DHCP DNS: ${DHCP_DNS:-none found}"
+        ifindex=$(cat "/sys/class/net/$IFACE/ifindex" 2>/dev/null)
+        lease_file="/run/systemd/netif/leases/$ifindex"
+        if [ -f "$lease_file" ]; then
+            echo "Lease file: $lease_file"
+            cat "$lease_file"
+        else
+            echo "No lease file at $lease_file"
+        fi
         echo ""
-        echo "=== HTTP probes ==="
-        echo -n "  Gateway:  "
-        curl -s -o /dev/null -w "HTTP %{http_code} (redirect: %{redirect_url})\n" --max-time 5 "http://$GW/" 2>/dev/null || echo "failed"
-        echo -n "  1.1.1.1:  "
-        curl -s -o /dev/null -w "HTTP %{http_code} (redirect: %{redirect_url})\n" --max-time 5 "http://1.1.1.1/" 2>/dev/null || echo "failed"
+
+        echo "=== HTTP Probes (full headers + body) ==="
+        for url in "http://$GW/" "http://1.1.1.1/"; do
+            echo "--- $url ---"
+            curl -sk -D - -o /dev/null -w "\nHTTP %{http_code} | redirect: %{redirect_url} | size: %{size_download}\n" --max-time 8 "$url" 2>/dev/null || echo "failed"
+            echo "--- body (first 500 chars) ---"
+            curl -sk --max-time 8 "$url" 2>/dev/null | head -c 500
+            echo ""
+            echo ""
+        done
+
+        echo "=== Portal Detection ==="
+        PORTAL_URL=$(detect_portal)
+        if [ -n "$PORTAL_URL" ]; then
+            echo "Detected: $PORTAL_URL"
+            PORTAL_DOMAIN=$(echo "$PORTAL_URL" | sed -n 's|https\?://\([^/]*\).*|\1|p')
+            echo "Domain: $PORTAL_DOMAIN"
+        else
+            echo "Not detected"
+            PORTAL_DOMAIN=""
+        fi
         echo ""
-        echo "=== DNS-over-HTTPS ==="
-        echo -n "  Google (8.8.8.8):  "
-        curl -sf --max-time 5 --resolve "dns.google:443:8.8.8.8" \
-            "https://dns.google/resolve?name=example.com&type=A" 2>/dev/null | grep -oP '"data"\s*:\s*"\K[^"]+' || echo "failed"
-        echo -n "  Cloudflare (1.1.1.1): "
-        curl -sf --max-time 5 --resolve "cloudflare-dns.com:443:1.1.1.1" \
-            "https://cloudflare-dns.com/dns-query?name=example.com&type=A" \
-            -H "accept: application/dns-json" 2>/dev/null | grep -oP '"data"\s*:\s*"\K[^"]+' || echo "failed"
+
+        echo "=== Direct DNS Test ==="
+        if [ -n "$DHCP_DNS" ]; then
+            echo "Testing DHCP DNS ($DHCP_DNS)..."
+            if command -v dig >/dev/null 2>&1; then
+                dig +short @"$DHCP_DNS" google.com 2>/dev/null || echo "dig: failed"
+            elif command -v resolvectl >/dev/null 2>&1; then
+                timeout 5 resolvectl query --interface="$IFACE" google.com 2>&1 | head -5 || echo "resolvectl: failed"
+            else
+                python3 -c "
+import socket, struct, sys
+def q(n):
+    h=b'\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00'
+    for l in n.split('.'): h+=bytes([len(l)])+l.encode()
+    h+=b'\x00\x00\x01\x00\x01'; return h
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(3)
+s.sendto(q('google.com'),('$DHCP_DNS',53))
+d=s.recvfrom(512)[0]; s.close()
+anc=struct.unpack('!H',d[6:8])[0]
+print(f'answers: {anc}')
+" 2>/dev/null || echo "python3 dns: failed"
+            fi
+            echo ""
+            if [ -n "$PORTAL_DOMAIN" ]; then
+                echo "Resolving portal domain ($PORTAL_DOMAIN) via DHCP DNS..."
+                if command -v dig >/dev/null 2>&1; then
+                    dig +short @"$DHCP_DNS" "$PORTAL_DOMAIN" 2>/dev/null || echo "dig: failed"
+                elif command -v resolvectl >/dev/null 2>&1; then
+                    timeout 5 resolvectl query --interface="$IFACE" "$PORTAL_DOMAIN" 2>&1 | head -5 || echo "resolvectl: failed"
+                else
+                    echo "(skipped - no dig or resolvectl)"
+                fi
+            fi
+        else
+            echo "No DHCP DNS available, skipping."
+        fi
         echo ""
+
+        echo "=== Connectivity ==="
+        if [ -n "$DHCP_DNS" ]; then
+            echo -n "DHCP DNS ($DHCP_DNS) port 53: "
+            timeout 3 bash -c "echo >/dev/udp/$DHCP_DNS/53" 2>/dev/null && echo "reachable" || echo "unreachable"
+        fi
+        echo -n "Proxy port $PROXY_PORT: "
+        ss -tlnp 2>/dev/null | grep -q ":$PROXY_PORT " && echo "in use" || echo "free"
+        echo -n "python3: "
+        python3 --version 2>/dev/null || echo "not found"
+        echo ""
+
+        echo "=== Browsers ==="
+        for cmd in chromium google-chrome google-chrome-stable firefox; do
+            if command -v "$cmd" >/dev/null 2>&1; then
+                echo "  $cmd: $(command -v "$cmd")"
+            else
+                echo "  $cmd: not found"
+            fi
+        done
+        echo ""
+
+        echo "=== Firewall ==="
+        if command -v iptables >/dev/null 2>&1; then
+            iptables -L -n 2>/dev/null | head -30 || echo "no permission"
+        elif command -v nft >/dev/null 2>&1; then
+            nft list ruleset 2>/dev/null | head -30 || echo "no permission"
+        else
+            echo "neither iptables nor nft found"
+        fi
+        echo ""
+
         echo "=== Proxy ==="
         if is_proxy_running; then
             echo "Running (PID $(cat "$PID_FILE"), port $PROXY_PORT)"
         else
             echo "Stopped"
         fi
+        if [ -f "$PROXY_LOG" ]; then
+            echo ""
+            echo "=== Proxy Log ==="
+            cat "$PROXY_LOG"
+        fi
+        echo ""
+        echo "Debug log saved to $DEBUG_LOG"
         ;;
     *)
         echo "Usage: omarchy-captive-portal on [--browser BROWSER]|off|status|debug"
