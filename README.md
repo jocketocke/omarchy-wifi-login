@@ -96,6 +96,11 @@ the same location:
 The script saves your original MAC to `/tmp/omarchy-original-mac`. If connected
 to WiFi, it disconnects, changes MAC, and reconnects automatically.
 
+## TODO
+
+- **Firefox support** — Firefox doesn't support `--proxy-server` per-instance. Could be solved by creating a temporary Firefox profile with proxy config or using the `MOZ_PROXY` environment variable.
+- **Auto-detect VPN interference** — Check if WireGuard/VPN has a default route and warn the user before attempting portal detection.
+
 ## License
 
 MIT
