@@ -24,13 +24,13 @@ detect_browser() {
         echo "Specified browser '$BROWSER' not found." >&2
         return 1
     fi
-    for cmd in chromium google-chrome google-chrome-stable firefox; do
+    for cmd in chromium google-chrome google-chrome-stable; do
         if command -v "$cmd" >/dev/null 2>&1; then
             BROWSER="$cmd"
             return 0
         fi
     done
-    echo "No supported browser found (tried: chromium, google-chrome, firefox)." >&2
+    echo "No supported browser found (tried: chromium, google-chrome)." >&2
     return 1
 }
 
@@ -129,27 +129,12 @@ watch_for_connectivity() {
 
 launch_browser() {
     local url="$1"
-    case "$BROWSER" in
-        chromium|google-chrome|google-chrome-stable)
-            nohup "$BROWSER" \
-                --incognito \
-                --no-first-run \
-                --proxy-server="socks5://127.0.0.1:$PROXY_PORT" \
-                --host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE 127.0.0.1" \
-                "$url" >/dev/null 2>&1 & disown
-            ;;
-        firefox)
-            nohup firefox \
-                --private-window \
-                "$url" >/dev/null 2>&1 & disown
-            echo "Note: Firefox does not support --proxy-server per-instance." >&2
-            echo "The system proxy is not changed. If DNS resolution fails," >&2
-            echo "consider using Chromium for captive portal handling." >&2
-            ;;
-        *)
-            nohup xdg-open "$url" >/dev/null 2>&1 & disown
-            ;;
-    esac
+    nohup "$BROWSER" \
+        --incognito \
+        --no-first-run \
+        --proxy-server="socks5://127.0.0.1:$PROXY_PORT" \
+        --host-resolver-rules="MAP * ~NOTFOUND, EXCLUDE 127.0.0.1" \
+        "$url" >/dev/null 2>&1 & disown
 }
 
 case "${1:-}" in
@@ -355,7 +340,7 @@ print(f'answers: {anc}')
         echo ""
 
         echo "=== Browsers ==="
-        for cmd in chromium google-chrome google-chrome-stable firefox; do
+        for cmd in chromium google-chrome google-chrome-stable; do
             if command -v "$cmd" >/dev/null 2>&1; then
                 echo "  $cmd: $(command -v "$cmd")"
             else

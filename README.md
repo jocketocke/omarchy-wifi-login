@@ -1,15 +1,51 @@
-# WiFi Login (omarchy-captive-portal)
+# Omarchy WiFi Login
 
-Handle captive portal (WiFi login) pages when using custom DNS servers.
+Handle captive portal (WiFi login) pages on public WiFi when using custom DNS
+servers (AdGuard, NextDNS, DNSForge, etc).
 
-When you run a custom DNS (e.g. AdGuard, NextDNS) on your machine, captive
-portals on public WiFi networks often break — the browser can't resolve the
-portal's domain, so you're stuck unable to accept the terms.
+When you run custom DNS, captive portals on public WiFi networks often break —
+the browser can't resolve the portal's domain, so you're stuck unable to accept
+the terms. This tool works around it by launching a local SOCKS5 proxy that
+resolves DNS via the DHCP-provided DNS server, then opens a browser through that
+proxy. No `sudo` required, no system DNS changes, no `/etc/hosts` modifications.
+The proxy auto-stops when the portal is accepted.
 
-This tool works around it by launching a local SOCKS5 proxy that resolves DNS
-via the DHCP-provided DNS server (bypassing your custom DNS), then opening a
-browser pointed at that proxy. No `sudo` required, no system DNS changes, no
-`/etc/hosts` modifications. The proxy auto-stops when the portal is accepted.
+Designed for [Omarchy](https://omarchy.org) (Arch + Hyprland).
+
+## Install
+
+```bash
+git clone https://github.com/jocketocke/omarchy-wifi-login.git
+cd omarchy-wifi-login
+./install.sh
+```
+
+This installs 3 files:
+
+- `~/.local/bin/omarchy-captive-portal` — CLI
+- `~/.local/lib/omarchy-captive-portal/captive-proxy.py` — SOCKS5 proxy
+- `~/.local/share/applications/wifi-login.desktop` — Walker app launcher entry
+
+After installing, "WiFi Login" will appear in your Walker app launcher.
+
+## Uninstall
+
+```bash
+./uninstall.sh
+```
+
+## Usage
+
+**Walker app launcher (recommended):** Search for "WiFi Login". That's it.
+
+**CLI:**
+
+```bash
+omarchy-captive-portal on                    # Detect portal, start proxy, open browser
+omarchy-captive-portal off                   # Stop proxy manually
+omarchy-captive-portal status                # Show current state
+omarchy-captive-portal debug                 # Full network diagnostics (saves to /tmp/captive-portal-debug.log)
+```
 
 ## How it works
 
@@ -22,44 +58,43 @@ browser pointed at that proxy. No `sudo` required, no system DNS changes, no
 6. Proxy auto-stops when it detects the portal is gone (checked every 10s)
 7. Your system DNS was never touched
 
-## Install
-
-```bash
-git clone https://github.com/anomalyco/dns-switch.git
-cd dns-switch
-./install.sh
-```
-
-This installs:
-- `~/.local/bin/omarchy-captive-portal` — CLI
-- `~/.local/lib/omarchy-captive-portal/captive-proxy.py` — SOCKS5 proxy
-- `~/.local/share/applications/wifi-login.desktop` — app launcher entry
-
-## Usage
-
-**App launcher (recommended):** Search for "WiFi Login" in your app launcher.
-
-**CLI:**
-```bash
-omarchy-captive-portal on                    # Detect portal, start proxy, open browser
-omarchy-captive-portal on --browser firefox  # Use a specific browser
-omarchy-captive-portal off                   # Stop proxy manually
-omarchy-captive-portal status                # Show current state
-omarchy-captive-portal debug                 # Full network diagnostics (saves to /tmp/)
-```
-
 ## Requirements
 
+All included with Omarchy by default:
+
 - Linux with systemd-networkd (reads DHCP lease from `/run/systemd/netif/leases/`)
-- Python 3.7+
-- Chromium (or Firefox)
+- Python 3.7+ (included with Omarchy)
+- Chromium (included with Omarchy)
 - `curl`, `notify-send`
 
-## Waybar widget (optional)
+## Troubleshooting
 
-A waybar widget is included in `waybar/` but not installed by default. To add it
-manually, copy `waybar/captive-portal.sh` to `~/.config/waybar/scripts/` and add
-the `custom/captive-portal` module to your waybar config.
+**VPN / WireGuard must be off during detection.** If you have a VPN tunnel
+running with a default route, the portal detection probes will route through
+the tunnel instead of the WiFi network, and detection will fail. Disconnect
+your VPN before using this tool, then reconnect after accepting the portal.
+
+**Portal not detected?** Run `omarchy-captive-portal debug` and check
+`/tmp/captive-portal-debug.log` for details.
+
+## Repo tools (not installed)
+
+These scripts are included in the repo for development and testing:
+
+### MAC spoofing
+
+Some captive portals track your device by MAC address. Useful for re-testing at
+the same location:
+
+```bash
+./scripts/mac-spoof random                # Random locally-administered MAC
+./scripts/mac-spoof set AA:BB:CC:DD:EE:FF # Specific MAC
+./scripts/mac-spoof restore               # Restore original MAC
+./scripts/mac-spoof show                  # Show current and original MAC
+```
+
+The script saves your original MAC to `/tmp/omarchy-original-mac`. If connected
+to WiFi, it disconnects, changes MAC, and reconnects automatically.
 
 ## License
 

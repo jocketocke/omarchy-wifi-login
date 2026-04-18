@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=WiFi Login
-Comment=Handle captive portal login pages
+Comment=Handle captive portal WiFi login pages with custom DNS
 Exec=omarchy-captive-portal on
 Icon=network-wireless
 Categories=Network;System;

@@ -1,0 +1,138 @@
+#!/bin/bash
+set -e
+
+IFACE="wlan0"
+ORIGINAL_MAC_FILE="/tmp/omarchy-original-mac"
+
+get_current_mac() {
+    cat "/sys/class/net/$IFACE/address" 2>/dev/null
+}
+
+generate_random_mac() {
+    local oui
+    oui=$(printf '%02x:%02x:%02x' $((RANDOM % 256)) $((RANDOM % 256)) $((RANDOM % 256)))
+    local nic
+    nic=$(printf '%02x:%02x:%02x' $((RANDOM % 256)) $((RANDOM % 256)) $((RANDOM % 256)))
+    local first
+    first=$(echo "$oui" | cut -d: -f1)
+    first=$(printf '%02x' $((0x$first & 0xfc | 0x02)))
+    echo "${first}:$(echo "$oui" | cut -d: -f2-):${nic}"
+}
+
+validate_mac() {
+    echo "$1" | grep -qE '^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$'
+}
+
+is_connected() {
+    iw dev "$IFACE" link 2>/dev/null | grep -q "Connected to"
+}
+
+get_ssid() {
+    iw dev "$IFACE" link 2>/dev/null | sed -n 's/.*SSID: \(.*\)/\1/p'
+}
+
+save_original_mac() {
+    if [ ! -f "$ORIGINAL_MAC_FILE" ]; then
+        get_current_mac > "$ORIGINAL_MAC_FILE"
+    fi
+}
+
+case "${1:-}" in
+    random)
+        NEW_MAC=$(generate_random_mac)
+        ;;
+    set)
+        if [ -z "${2:-}" ]; then
+            echo "Usage: omarchy-mac-spoof set AA:BB:CC:DD:EE:FF" >&2
+            exit 1
+        fi
+        if ! validate_mac "$2"; then
+            echo "Invalid MAC address: $2" >&2
+            exit 1
+        fi
+        NEW_MAC="$2"
+        ;;
+    restore)
+        if [ ! -f "$ORIGINAL_MAC_FILE" ]; then
+            echo "No saved original MAC found." >&2
+            exit 1
+        fi
+        NEW_MAC=$(cat "$ORIGINAL_MAC_FILE")
+        RESTORE=1
+        ;;
+    show)
+        echo "Interface: $IFACE"
+        echo "Current MAC: $(get_current_mac)"
+        if [ -f "$ORIGINAL_MAC_FILE" ]; then
+            echo "Original MAC: $(cat "$ORIGINAL_MAC_FILE")"
+        fi
+        SSID=$(get_ssid)
+        if [ -n "$SSID" ]; then
+            echo "Connected to: $SSID"
+        fi
+        exit 0
+        ;;
+    *)
+        echo "Usage: omarchy-mac-spoof random|set <MAC>|restore|show"
+        echo ""
+        echo "Commands:"
+        echo "  random        Spoof to a random locally-administered MAC"
+        echo "  set <MAC>     Spoof to a specific MAC address"
+        echo "  restore       Restore original MAC address"
+        echo "  show          Show current and original MAC"
+        exit 1
+        ;;
+esac
+
+if ! ip link show "$IFACE" &>/dev/null; then
+    echo "Interface $IFACE not found." >&2
+    exit 1
+fi
+
+CURRENT_MAC=$(get_current_mac)
+if [ "$NEW_MAC" = "$CURRENT_MAC" ]; then
+    echo "Already using $NEW_MAC, nothing to do."
+    exit 0
+fi
+
+SSID=$(get_ssid)
+WAS_CONNECTED=0
+if [ -n "$SSID" ]; then
+    WAS_CONNECTED=1
+    echo "Connected to: $SSID"
+fi
+
+if [ "$RESTORE" = 1 ]; then
+    echo "Restoring original MAC: $NEW_MAC"
+else
+    save_original_mac
+    echo "Spoofing MAC: $CURRENT_MAC -> $NEW_MAC"
+fi
+
+if [ "$WAS_CONNECTED" = 1 ]; then
+    echo "Disconnecting from $SSID..."
+    iw dev "$IFACE" disconnect
+    sleep 1
+fi
+
+echo "Bringing $IFACE down..."
+ip link set dev "$IFACE" down
+
+echo "Setting MAC to $NEW_MAC..."
+ip link set dev "$IFACE" address "$NEW_MAC"
+
+echo "Bringing $IFACE up..."
+ip link set dev "$IFACE" up
+
+if [ "$WAS_CONNECTED" = 1 ]; then
+    echo "Reconnecting to $SSID..."
+    iw dev "$IFACE" connect "$SSID" 2>/dev/null || true
+    echo "Waiting for DHCP..."
+    sleep 3
+fi
+
+echo "Done. New MAC: $(get_current_mac)"
+
+if [ "$RESTORE" = 1 ]; then
+    rm -f "$ORIGINAL_MAC_FILE"
+fi
